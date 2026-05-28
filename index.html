@@ -1,0 +1,838 @@
+<!DOCTYPE html>
+<html lang="el">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<title>TopoAR — ΕΓΣΑ87 Survey</title>
+
+<!-- ═══════════════════════════════════════════════════════
+     KALMAN GPS FILTER — πρέπει να τρέξει ΠΡΙΝ το AR.js
+     Κάνει patch το navigator.geolocation.watchPosition
+     ώστε όλοι οι καλούντες (και AR.js εσωτερικά)
+     να λαμβάνουν εξομαλυμμένες συντεταγμένες.
+     ═══════════════════════════════════════════════════════ -->
+<script>
+(function patchGPS() {
+  'use strict';
+  function KalmanAxis() { this.x=null; this.p=-1; this.ts=null; }
+  KalmanAxis.prototype.update = function(z, sigmaDeg, nowMs) {
+    var Q=7.3e-12, R=sigmaDeg*sigmaDeg;
+    if (this.p<0){this.x=z;this.p=R;this.ts=nowMs;return this;}
+    var dt=Math.max(0,(nowMs-this.ts)/1000); this.ts=nowMs;
+    this.p+=Q*dt;
+    var K=this.p/(this.p+R);
+    this.x+=K*(z-this.x); this.p=(1-K)*this.p;
+    return this;
+  };
+  var kLat=new KalmanAxis(), kLon=new KalmanAxis();
+  window._GPS={locked:false,anchorLat:null,anchorLon:null,
+    filtLat:null,filtLon:null,rawAcc:999,filtAcc:999,THRESHOLD:2.5};
+  var _orig=navigator.geolocation.watchPosition.bind(navigator.geolocation);
+  navigator.geolocation.watchPosition=function(success,error,opts){
+    return _orig(function(pos){
+      var c=pos.coords, ts=pos.timestamp||Date.now(), acc=c.accuracy;
+      var sigLat=acc/111111, cosLat=Math.cos(c.latitude*Math.PI/180);
+      var sigLon=acc/(111111*(cosLat||0.0001));
+      kLat.update(c.latitude,sigLat,ts); kLon.update(c.longitude,sigLon,ts);
+      var fLat=kLat.x, fLon=kLon.x, fAcc=Math.sqrt(kLat.p)*111111;
+      window._GPS.filtLat=fLat; window._GPS.filtLon=fLon;
+      window._GPS.rawAcc=acc; window._GPS.filtAcc=fAcc;
+      if(!window._GPS.locked && fAcc<=window._GPS.THRESHOLD){
+        window._GPS.locked=true;
+        window._GPS.anchorLat=fLat; window._GPS.anchorLon=fLon;
+        if(window._onGPSAnchor) window._onGPSAnchor(fAcc);
+      }
+      if(window._onGPSUpdate) window._onGPSUpdate(fLat,fLon,acc,fAcc);
+      var outLat=fLat, outLon=fLon;
+      if(window._GPS.locked && window._GPS.anchorLat!==null){
+        outLat=window._GPS.anchorLat; outLon=window._GPS.anchorLon;
+      }
+      success({coords:{latitude:outLat,longitude:outLon,accuracy:acc,
+        altitude:c.altitude,altitudeAccuracy:c.altitudeAccuracy,
+        heading:c.heading,speed:c.speed},timestamp:pos.timestamp});
+    },error,opts);
+  };
+})();
+</script>
+
+<!-- A-Frame & AR.js φορτώνονται απευθείας — ΟΧΙ δυναμικά -->
+<script src="https://aframe.io/releases/1.4.0/aframe.min.js"></script>
+<script src="https://cdn.jsdelivr.net/gh/AR-js-org/AR.js@3.4.5/aframe/build/aframe-ar.js"></script>
+<!-- proj4js για ΕΓΣΑ87 ↔ WGS84 -->
+<script src="https://cdnjs.cloudflare.com/ajax/libs/proj4js/2.9.0/proj4.js"></script>
+
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Space+Mono:ital,wght@0,400;0,700;1,400&family=Rajdhani:wght@300;400;500;600;700&display=swap" rel="stylesheet">
+
+<style>
+*,*::before,*::after{margin:0;padding:0;box-sizing:border-box;-webkit-tap-highlight-color:transparent;}
+:root{
+  --green:#7dff7d; --green-dim:#3dbb3d; --green-glow:rgba(125,255,125,0.15);
+  --green-bg:rgba(125,255,125,0.07); --red:#ff4444;
+  --bg:rgba(6,14,6,0.93); --bg-solid:#060e06;
+  --border:rgba(125,255,125,0.22); --text:#d4f7d4;
+  --text-dim:rgba(180,240,180,0.55);
+}
+html,body{width:100%;height:100%;overflow:hidden;font-family:'Rajdhani',sans-serif;background:#000;color:var(--text);touch-action:manipulation;}
+
+/* AR Scene */
+a-scene{position:fixed!important;inset:0!important;width:100vw!important;height:100vh!important;z-index:0;}
+.a-canvas{width:100%!important;height:100%!important;}
+
+/* UI Root */
+#ui{position:fixed;inset:0;z-index:100;pointer-events:none;display:flex;flex-direction:column;}
+
+/* Top Bar */
+#topbar{pointer-events:all;display:flex;align-items:center;justify-content:space-between;
+  padding:10px 14px;background:var(--bg);border-bottom:1px solid var(--border);
+  backdrop-filter:blur(12px);-webkit-backdrop-filter:blur(12px);flex-shrink:0;gap:8px;}
+#app-logo{font-family:'Space Mono',monospace;font-size:15px;font-weight:700;
+  color:var(--green);letter-spacing:3px;display:flex;align-items:center;gap:6px;}
+.logo-dot{width:8px;height:8px;background:var(--green);border-radius:50%;
+  animation:pulse 2s infinite;flex-shrink:0;}
+@keyframes pulse{0%,100%{box-shadow:0 0 0 0 rgba(125,255,125,0.6)}50%{box-shadow:0 0 0 6px rgba(125,255,125,0)}}
+.top-pills{display:flex;gap:6px;align-items:center;}
+.pill{font-family:'Space Mono',monospace;font-size:10px;letter-spacing:1px;
+  padding:4px 9px;border-radius:20px;border:1px solid var(--border);
+  background:var(--green-bg);color:var(--green);cursor:pointer;pointer-events:all;
+  transition:all .2s;white-space:nowrap;}
+.pill:active{transform:scale(.94);}
+#pt-count{pointer-events:none;}
+#gps-pill.locked{border-color:var(--green)!important;background:rgba(125,255,125,.18)!important;color:var(--green);}
+#gps-pill.poor{border-color:rgba(255,100,40,.6);color:#ff9944;}
+
+/* GPS warn bar */
+#gps-warn{pointer-events:none;display:none;align-items:center;justify-content:center;gap:6px;
+  background:rgba(40,10,0,0.92);border-bottom:1px solid rgba(255,120,40,.35);
+  padding:5px 14px;font-family:'Space Mono',monospace;font-size:9px;letter-spacing:1px;
+  color:#ff9944;backdrop-filter:blur(8px);flex-shrink:0;}
+
+/* View switcher */
+#view-switcher{pointer-events:all;position:absolute;top:60px;left:50%;transform:translateX(-50%);
+  display:flex;background:var(--bg);border:1px solid var(--border);border-radius:24px;
+  overflow:hidden;backdrop-filter:blur(10px);}
+.view-btn{font-family:'Space Mono',monospace;font-size:10px;letter-spacing:1.5px;
+  padding:7px 18px;background:transparent;color:var(--text-dim);border:none;cursor:pointer;transition:all .2s;}
+.view-btn.active{background:var(--green-glow);color:var(--green);}
+
+/* Plan view */
+#plan-view{position:fixed;inset:0;z-index:50;background:#030c03;display:none;
+  flex-direction:column;align-items:center;justify-content:center;}
+#plan-canvas{width:100%;max-width:480px;flex:1;display:block;}
+#plan-info{font-family:'Space Mono',monospace;font-size:10px;color:var(--text-dim);
+  padding:6px 0 10px;letter-spacing:1px;}
+
+/* FAB column */
+#fab-col{pointer-events:all;position:absolute;right:12px;top:108px;
+  display:flex;flex-direction:column;gap:8px;}
+.fab{width:46px;height:46px;border-radius:12px;background:var(--bg);border:1px solid var(--border);
+  color:var(--green);font-size:18px;display:flex;align-items:center;justify-content:center;
+  cursor:pointer;backdrop-filter:blur(10px);transition:all .2s;position:relative;}
+.fab:active{transform:scale(.9);}
+.fab .fab-label{position:absolute;right:54px;white-space:nowrap;background:var(--bg);
+  border:1px solid var(--border);color:var(--text-dim);font-family:'Space Mono',monospace;
+  font-size:9px;letter-spacing:1px;padding:4px 8px;border-radius:6px;pointer-events:none;
+  opacity:0;transition:opacity .2s;}
+.fab:hover .fab-label{opacity:1;}
+#fab-polygon{border-color:rgba(0,220,80,.3);color:#00dd55;}
+#fab-polygon.ready{border-color:#00dd55;background:rgba(0,220,80,.12);}
+#fab-clear{border-color:rgba(255,80,80,.25);color:#ff6666;}
+
+/* Points panel */
+#pts-panel{pointer-events:all;position:absolute;left:0;top:60px;width:190px;
+  max-height:50vh;overflow-y:auto;background:var(--bg);border-right:1px solid var(--border);
+  border-bottom:1px solid var(--border);border-bottom-right-radius:10px;
+  backdrop-filter:blur(12px);transform:translateX(-144px);transition:transform .3s ease;display:none;}
+#pts-panel:hover,#pts-panel.peek{transform:translateX(0);}
+#pts-header{padding:8px 12px;font-family:'Space Mono',monospace;font-size:9px;letter-spacing:2px;
+  color:var(--green);border-bottom:1px solid var(--border);display:flex;align-items:center;
+  justify-content:space-between;position:sticky;top:0;background:var(--bg);}
+.pt-item{padding:8px 12px;border-bottom:1px solid rgba(125,255,125,.08);cursor:pointer;transition:background .15s;}
+.pt-item:hover{background:var(--green-bg);}
+.pt-item-name{font-size:13px;font-weight:600;color:var(--text);}
+.pt-item-sub{font-family:'Space Mono',monospace;font-size:8px;color:var(--text-dim);margin-top:2px;line-height:1.5;}
+.pt-delete{float:right;color:#ff6666;font-size:14px;background:none;border:none;cursor:pointer;padding:0 2px;line-height:1;}
+
+/* Bottom panel */
+#input-panel{pointer-events:all;position:absolute;bottom:0;left:0;right:0;
+  background:var(--bg);border-top:1px solid var(--border);backdrop-filter:blur(16px);
+  -webkit-backdrop-filter:blur(16px);padding:0;
+  transform:translateY(0);transition:transform .35s cubic-bezier(.4,0,.2,1);border-radius:16px 16px 0 0;}
+#input-panel.collapsed{transform:translateY(calc(100% - 46px));}
+#panel-handle{display:flex;align-items:center;justify-content:space-between;
+  padding:13px 16px;cursor:pointer;user-select:none;}
+#panel-handle-title{font-family:'Space Mono',monospace;font-size:10px;letter-spacing:2px;
+  color:var(--green);display:flex;align-items:center;gap:8px;}
+.handle-bar{width:36px;height:3px;background:var(--border);border-radius:2px;
+  position:absolute;top:6px;left:50%;transform:translateX(-50%);}
+.chevron{color:var(--green);font-size:14px;transition:transform .3s;}
+#input-panel.collapsed .chevron{transform:rotate(180deg);}
+#panel-body{padding:0 14px 18px;}
+.c-tabs{display:flex;gap:6px;margin-bottom:12px;}
+.c-tab{flex:1;padding:8px 0;font-family:'Space Mono',monospace;font-size:9px;letter-spacing:1.5px;
+  text-align:center;border-radius:6px;border:1px solid var(--border);background:transparent;
+  color:var(--text-dim);cursor:pointer;transition:all .2s;}
+.c-tab.active{background:var(--green-glow);border-color:var(--green);color:var(--green);}
+.row2{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:8px;}
+.inp-grp{display:flex;flex-direction:column;gap:4px;}
+.inp-grp label{font-family:'Space Mono',monospace;font-size:8px;letter-spacing:1.5px;
+  color:var(--text-dim);text-transform:uppercase;}
+.inp-grp input{background:rgba(125,255,125,.05);border:1px solid var(--border);border-radius:6px;
+  color:#e8ffe8;font-family:'Space Mono',monospace;font-size:13px;padding:9px 10px;outline:none;
+  -webkit-appearance:none;transition:border-color .2s,background .2s;width:100%;}
+.inp-grp input:focus{border-color:var(--green);background:rgba(125,255,125,.1);}
+.inp-grp input::placeholder{color:var(--text-dim);font-size:11px;}
+.btn-row{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:10px;}
+.btn{padding:13px 10px;border:none;border-radius:8px;font-family:'Space Mono',monospace;
+  font-size:10px;letter-spacing:1.5px;cursor:pointer;transition:all .18s;
+  display:flex;align-items:center;justify-content:center;gap:6px;}
+.btn:active{transform:scale(.96);}
+#btn-spawn{background:var(--green);color:#021002;font-weight:700;}
+#btn-spawn:active{background:#5de05d;}
+#btn-useGPS{background:var(--green-bg);color:var(--green);border:1px solid var(--border);font-size:9px;}
+
+/* Toast */
+#toast{position:fixed;top:72px;left:50%;transform:translateX(-50%) translateY(-8px);
+  background:rgba(10,24,10,.95);border:1px solid var(--border);color:var(--green);
+  font-family:'Space Mono',monospace;font-size:10px;letter-spacing:1px;
+  padding:8px 16px;border-radius:20px;pointer-events:none;opacity:0;transition:all .25s;
+  white-space:nowrap;z-index:200;backdrop-filter:blur(10px);}
+#toast.show{opacity:1;transform:translateX(-50%) translateY(0);}
+#toast.err{border-color:var(--red);color:var(--red);}
+
+/* Area modal */
+#area-modal{position:fixed;inset:0;z-index:300;background:rgba(0,8,0,.7);display:none;
+  align-items:center;justify-content:center;backdrop-filter:blur(8px);pointer-events:all;}
+#area-modal.open{display:flex;}
+#area-card{background:var(--bg-solid);border:1px solid var(--green);border-radius:16px;
+  padding:28px 32px;text-align:center;min-width:260px;
+  box-shadow:0 0 60px rgba(125,255,125,.15);animation:popIn .3s cubic-bezier(.34,1.56,.64,1);}
+@keyframes popIn{from{transform:scale(.8);opacity:0}to{transform:scale(1);opacity:1}}
+#area-card h3{font-family:'Space Mono',monospace;font-size:9px;letter-spacing:3px;color:var(--text-dim);margin-bottom:16px;}
+#area-sqm{font-family:'Space Mono',monospace;font-size:36px;font-weight:700;color:var(--green);line-height:1;}
+#area-label{font-size:15px;color:var(--text-dim);margin-left:4px;}
+#area-conversions{margin-top:10px;font-family:'Space Mono',monospace;font-size:11px;color:var(--text-dim);line-height:1.7;}
+#area-pts-count{margin-top:14px;font-size:12px;color:var(--text-dim);letter-spacing:1px;}
+#area-perimeter{margin-top:4px;font-family:'Space Mono',monospace;font-size:11px;color:var(--text-dim);}
+#area-close{margin-top:20px;padding:9px 24px;background:var(--green-bg);border:1px solid var(--border);
+  color:var(--green);font-family:'Space Mono',monospace;font-size:10px;letter-spacing:1px;
+  border-radius:8px;cursor:pointer;transition:all .2s;}
+#area-close:hover{background:var(--green-glow);}
+
+/* Loading screen */
+#loader{position:fixed;inset:0;z-index:999;background:#030c03;
+  display:flex;flex-direction:column;align-items:center;justify-content:center;transition:opacity .5s;}
+#loader-title{font-family:'Space Mono',monospace;font-size:26px;font-weight:700;
+  letter-spacing:5px;color:var(--green);margin-bottom:4px;}
+#loader-sub{font-family:'Space Mono',monospace;font-size:10px;letter-spacing:3px;
+  color:var(--text-dim);margin-bottom:30px;}
+.loader-bar{width:180px;height:2px;background:rgba(125,255,125,.15);border-radius:1px;overflow:hidden;}
+.loader-fill{height:100%;background:var(--green);animation:lfill 2.2s ease-out forwards;}
+@keyframes lfill{from{width:0}to{width:100%}}
+#loader-status{margin-top:18px;font-family:'Space Mono',monospace;font-size:9px;letter-spacing:1.5px;color:var(--text-dim);}
+.loader-grid{display:grid;grid-template-columns:1fr 1fr;gap:6px;margin-top:24px;width:200px;}
+.loader-chip{background:rgba(125,255,125,.05);border:1px solid var(--border);border-radius:6px;
+  padding:6px;font-family:'Space Mono',monospace;font-size:8px;letter-spacing:1px;color:var(--text-dim);text-align:center;}
+
+::-webkit-scrollbar{width:3px;}
+::-webkit-scrollbar-track{background:transparent;}
+::-webkit-scrollbar-thumb{background:var(--border);border-radius:2px;}
+</style>
+</head>
+<body>
+
+<!-- LOADING SCREEN -->
+<div id="loader">
+  <div id="loader-title">TOPO<span style="color:#fff;font-weight:300">AR</span></div>
+  <div id="loader-sub">ΕΓΣΑ87 · TOPOGRAPHIC SURVEY</div>
+  <div class="loader-bar"><div class="loader-fill"></div></div>
+  <div id="loader-status">Initializing AR engine…</div>
+  <div class="loader-grid">
+    <div class="loader-chip">ΕΓΣΑ87<br><span style="color:var(--green)">EPSG:2100</span></div>
+    <div class="loader-chip">WGS84<br><span style="color:var(--green)">GPS READY</span></div>
+    <div class="loader-chip">AR.js<br><span style="color:var(--green)">v3.4.5</span></div>
+    <div class="loader-chip">PROJ4<br><span style="color:var(--green)">v2.9.0</span></div>
+  </div>
+</div>
+
+<!-- AR SCENE — φορτώνεται αυτόματα, ζητάει κάμερα μόνο του -->
+<a-scene
+  id="ar-scene"
+  vr-mode-ui="enabled: false"
+  arjs="sourceType: webcam; videoTexture: true; debugUIEnabled: false"
+  renderer="antialias: true; alpha: true; logarithmicDepthBuffer: true"
+  embedded>
+  <a-camera id="ar-cam" gps-camera rotation-reader near="0.01" far="100000"></a-camera>
+</a-scene>
+
+<!-- PLAN VIEW -->
+<div id="plan-view">
+  <canvas id="plan-canvas"></canvas>
+  <div id="plan-info">PINCH OR SCROLL TO ZOOM · DRAG TO PAN</div>
+</div>
+
+<!-- AREA MODAL -->
+<div id="area-modal">
+  <div id="area-card">
+    <h3>⬡ POLYGON AREA</h3>
+    <div><span id="area-sqm">0</span><span id="area-label">m²</span></div>
+    <div id="area-conversions"></div>
+    <div id="area-pts-count"></div>
+    <div id="area-perimeter"></div>
+    <button id="area-close" onclick="closeAreaModal()">✕ CLOSE</button>
+  </div>
+</div>
+
+<!-- MAIN UI -->
+<div id="ui">
+  <div id="topbar">
+    <div id="app-logo"><div class="logo-dot"></div>TopoAR</div>
+    <div class="top-pills">
+      <div class="pill" id="pt-count">PTS: 0</div>
+      <div class="pill" id="gps-pill" onclick="toggleGPSLock()" title="Tap to lock/unlock GPS">GPS…</div>
+    </div>
+  </div>
+  <div id="gps-warn">⚠ &nbsp;Weak GPS — move outdoors · tap pill to lock manually</div>
+
+  <div id="view-switcher">
+    <button class="view-btn active" id="vbtn-ar"   onclick="switchView('ar')">⊕ AR</button>
+    <button class="view-btn"        id="vbtn-plan" onclick="switchView('plan')">◫ PLAN</button>
+  </div>
+
+  <div id="fab-col">
+    <div class="fab" id="fab-polygon" onclick="createPolygon()">⬡<span class="fab-label">CREATE POLYGON</span></div>
+    <div class="fab" id="fab-undo"    onclick="undoLastPoint()">↩<span class="fab-label">UNDO POINT</span></div>
+    <div class="fab" id="fab-clear"   onclick="clearAll()">✕<span class="fab-label">CLEAR ALL</span></div>
+  </div>
+
+  <div id="pts-panel">
+    <div id="pts-header"><span>◦ POINTS</span><span id="pts-header-count" style="color:var(--text-dim)">0</span></div>
+    <div id="pts-list"></div>
+  </div>
+
+  <div id="toast"></div>
+
+  <div id="input-panel" class="collapsed">
+    <div class="handle-bar"></div>
+    <div id="panel-handle" onclick="togglePanel()">
+      <div id="panel-handle-title">⊕ &nbsp;INPUT COORDINATES</div>
+      <span class="chevron">▴</span>
+    </div>
+    <div id="panel-body">
+      <div class="c-tabs">
+        <button class="c-tab active" id="tab-egsa" onclick="setCoordMode('egsa')">ΕΓΣΑ87</button>
+        <button class="c-tab"        id="tab-wgs"  onclick="setCoordMode('wgs')">WGS84 / GPS</button>
+      </div>
+      <div id="inputs-egsa">
+        <div class="row2">
+          <div class="inp-grp"><label>X — Easting (m)</label><input type="number" id="ex" placeholder="π.χ. 480000" step="0.001" inputmode="decimal"></div>
+          <div class="inp-grp"><label>Y — Northing (m)</label><input type="number" id="ey" placeholder="π.χ. 4200000" step="0.001" inputmode="decimal"></div>
+        </div>
+      </div>
+      <div id="inputs-wgs" style="display:none">
+        <div class="row2">
+          <div class="inp-grp"><label>Latitude (°)</label><input type="number" id="wlat" placeholder="38.000000" step="0.000001" inputmode="decimal"></div>
+          <div class="inp-grp"><label>Longitude (°)</label><input type="number" id="wlon" placeholder="23.700000" step="0.000001" inputmode="decimal"></div>
+        </div>
+      </div>
+      <div class="row2">
+        <div class="inp-grp"><label>Point Name</label><input type="text" id="pname" placeholder="π.χ. Σ1, Corner A…"></div>
+        <div class="inp-grp"><label>Notes / Elevation</label><input type="text" id="pinfo" placeholder="H=120.5m…"></div>
+      </div>
+      <div class="btn-row">
+        <button class="btn" id="btn-spawn"  onclick="spawnPoint()">⊕ &nbsp;SPAWN POINT</button>
+        <button class="btn" id="btn-useGPS" onclick="useCurrentGPS()">⌖ &nbsp;USE MY GPS</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script>
+'use strict';
+
+/* ── PROJ4: ΕΓΣΑ87 = EPSG:2100 ─────────────────────────────── */
+proj4.defs("EPSG:2100",
+  "+proj=tmerc +lat_0=0 +lon_0=24 +k=0.9996 +x_0=500000 +y_0=0 " +
+  "+ellps=GRS80 +towgs84=-199.87,74.79,246.62 +units=m +no_defs");
+
+/* ── STATE ──────────────────────────────────────────────────── */
+const S={
+  points:[],coordMode:'egsa',panelOpen:false,viewMode:'ar',
+  polygonEl:null,deviceLat:null,deviceLon:null,
+  planZoom:1,planOffX:0,planOffY:0
+};
+
+/* ── A-FRAME COMPONENT: billboard ───────────────────────────── */
+AFRAME.registerComponent('billboard',{
+  tick(){
+    const cam=document.getElementById('ar-cam');
+    if(!cam) return;
+    const wp=new THREE.Vector3();
+    cam.object3D.getWorldPosition(wp);
+    this.el.object3D.lookAt(wp);
+  }
+});
+
+/* ── COORDINATE HELPERS ──────────────────────────────────────── */
+const egsa87ToWGS84=(x,y)=>proj4("EPSG:2100","WGS84",[x,y]);
+const wgs84ToEGSA87=(lat,lon)=>proj4("WGS84","EPSG:2100",[lon,lat]);
+
+function haversine(lat1,lon1,lat2,lon2){
+  const R=6371000,toR=Math.PI/180,dLat=(lat2-lat1)*toR,dLon=(lon2-lon1)*toR;
+  const a=Math.sin(dLat/2)**2+Math.cos(lat1*toR)*Math.cos(lat2*toR)*Math.sin(dLon/2)**2;
+  return R*2*Math.atan2(Math.sqrt(a),Math.sqrt(1-a));
+}
+function arOffset(lat1,lon1,lat2,lon2){
+  const R=6371000,toR=Math.PI/180,latMid=((lat1+lat2)/2)*toR;
+  return{dx:(lon2-lon1)*toR*Math.cos(latMid)*R, dz:-(lat2-lat1)*toR*R};
+}
+function polygonAreaM2(pts){
+  if(pts.length<3) return 0;
+  const c=pts.map(p=>wgs84ToEGSA87(p.lat,p.lon));
+  let area=0; const n=c.length;
+  for(let i=0;i<n;i++){const j=(i+1)%n;area+=c[i][0]*c[j][1]-c[j][0]*c[i][1];}
+  return Math.abs(area)/2;
+}
+function polygonPerimeter(pts){
+  let p=0;
+  for(let i=0;i<pts.length;i++){const j=(i+1)%pts.length;p+=haversine(pts[i].lat,pts[i].lon,pts[j].lat,pts[j].lon);}
+  return p;
+}
+
+/* ── TOAST ───────────────────────────────────────────────────── */
+let _tt=null;
+function toast(msg,isErr=false){
+  const el=document.getElementById('toast');
+  el.textContent=msg; el.className='show'+(isErr?' err':'');
+  clearTimeout(_tt); _tt=setTimeout(()=>el.className='',3000);
+}
+
+/* ── GPS ─────────────────────────────────────────────────────── */
+window._onGPSUpdate=function(fLat,fLon,rawAcc,filtAcc){
+  S.deviceLat=fLat; S.deviceLon=fLon;
+  _updateGPSPill(rawAcc,filtAcc);
+};
+window._onGPSAnchor=function(fAcc){
+  toast('⚓ Auto-anchored ±'+fAcc.toFixed(1)+'m — tap GPS pill to unlock');
+  _updateGPSPill(window._GPS.rawAcc,fAcc);
+};
+function _updateGPSPill(rawAcc,filtAcc){
+  const pill=document.getElementById('gps-pill');
+  const warn=document.getElementById('gps-warn');
+  if(window._GPS&&window._GPS.locked){
+    const fa=(filtAcc!==undefined?filtAcc:window._GPS.filtAcc)||0;
+    pill.textContent='🔒 ±'+fa.toFixed(1)+'m'; pill.className='pill locked';
+    warn.style.display='none';
+  } else {
+    const a=rawAcc||999;
+    pill.textContent='±'+(a<10?a.toFixed(1):Math.round(a))+'m';
+    pill.className='pill'+(a>20?' poor':'');
+    warn.style.display=a>20?'flex':'none';
+  }
+}
+function toggleGPSLock(){
+  if(!window._GPS) return;
+  if(window._GPS.locked){
+    window._GPS.locked=false; window._GPS.anchorLat=null; window._GPS.anchorLon=null;
+    toast('🔓 GPS unlocked');
+  } else {
+    if(window._GPS.filtLat===null){toast('GPS not ready yet',true);return;}
+    window._GPS.locked=true;
+    window._GPS.anchorLat=window._GPS.filtLat; window._GPS.anchorLon=window._GPS.filtLon;
+    toast('🔒 GPS locked manually');
+  }
+  _updateGPSPill(window._GPS.rawAcc,window._GPS.filtAcc);
+}
+function startGPS(){
+  if(!navigator.geolocation){document.getElementById('gps-pill').textContent='NO GPS';return;}
+  navigator.geolocation.watchPosition(
+    ()=>{}, // handled by Kalman interceptor → _onGPSUpdate
+    ()=>{document.getElementById('gps-pill').textContent='GPS ✕';},
+    {enableHighAccuracy:true,maximumAge:500,timeout:15000}
+  );
+}
+function useCurrentGPS(){
+  if(S.deviceLat===null){toast('GPS not available yet',true);return;}
+  if(S.coordMode==='wgs'){
+    document.getElementById('wlat').value=S.deviceLat.toFixed(7);
+    document.getElementById('wlon').value=S.deviceLon.toFixed(7);
+  } else {
+    const[x,y]=wgs84ToEGSA87(S.deviceLat,S.deviceLon);
+    document.getElementById('ex').value=x.toFixed(3);
+    document.getElementById('ey').value=y.toFixed(3);
+  }
+  toast('✓ Current GPS filled');
+}
+
+/* ── UI HELPERS ──────────────────────────────────────────────── */
+function togglePanel(){
+  S.panelOpen=!S.panelOpen;
+  document.getElementById('input-panel').classList.toggle('collapsed',!S.panelOpen);
+}
+function setCoordMode(mode){
+  S.coordMode=mode;
+  document.getElementById('tab-egsa').classList.toggle('active',mode==='egsa');
+  document.getElementById('tab-wgs').classList.toggle('active',mode==='wgs');
+  document.getElementById('inputs-egsa').style.display=mode==='egsa'?'':'none';
+  document.getElementById('inputs-wgs').style.display=mode==='wgs'?'':'none';
+}
+function switchView(mode){
+  S.viewMode=mode;
+  document.getElementById('vbtn-ar').classList.toggle('active',mode==='ar');
+  document.getElementById('vbtn-plan').classList.toggle('active',mode==='plan');
+  document.getElementById('plan-view').style.display=mode==='plan'?'flex':'none';
+  if(mode==='plan') drawPlan();
+}
+function closeAreaModal(){document.getElementById('area-modal').classList.remove('open');}
+function updateUI(){
+  const n=S.points.length;
+  document.getElementById('pt-count').textContent=`PTS: ${n}`;
+  document.getElementById('pts-header-count').textContent=n;
+  document.getElementById('pts-panel').style.display=n>0?'':'none';
+  document.getElementById('fab-polygon').classList.toggle('ready',n>=3);
+  const list=document.getElementById('pts-list'); list.innerHTML='';
+  S.points.forEach((p,i)=>{
+    const d=document.createElement('div'); d.className='pt-item';
+    d.innerHTML=`<button class="pt-delete" onclick="event.stopPropagation();deletePoint(${i})">✕</button>
+      <div class="pt-item-name">${i+1}. ${p.name}</div>
+      <div class="pt-item-sub">${p.lat.toFixed(6)}°N &nbsp;${p.lon.toFixed(6)}°E<br>
+      ${p.egX?'X:'+p.egX.toFixed(1)+' Y:'+p.egY.toFixed(1):''}${p.info?'<br>'+p.info:''}</div>`;
+    list.appendChild(d);
+  });
+}
+
+/* ── AR ENTITY BUILDERS ──────────────────────────────────────── */
+function makeLabel(name,info,lat,lon,index){
+  const wrap=document.createElement('a-entity');
+  wrap.setAttribute('position','0 2.3 0'); wrap.setAttribute('billboard','');
+  const bg=document.createElement('a-plane');
+  bg.setAttribute('width','2.0'); bg.setAttribute('height',info?'1.05':'0.78');
+  bg.setAttribute('color','#0a180a'); bg.setAttribute('material','shader:flat;transparent:true;opacity:0.88');
+  wrap.appendChild(bg);
+  const bord=document.createElement('a-plane');
+  bord.setAttribute('width','2.05'); bord.setAttribute('height',info?'1.10':'0.83');
+  bord.setAttribute('position','0 0 -0.02'); bord.setAttribute('color','#7dff7d');
+  bord.setAttribute('material','shader:flat;transparent:true;opacity:0.25'); wrap.appendChild(bord);
+  const badge=document.createElement('a-circle');
+  badge.setAttribute('radius','0.13'); badge.setAttribute('color','#7dff7d');
+  badge.setAttribute('position',`-0.85 ${info?'0.36':'0.24'} 0.02`);
+  badge.setAttribute('material','shader:flat'); wrap.appendChild(badge);
+  const idxTxt=document.createElement('a-text');
+  idxTxt.setAttribute('value',String(index+1)); idxTxt.setAttribute('color','#021002');
+  idxTxt.setAttribute('width','0.45'); idxTxt.setAttribute('align','center');
+  idxTxt.setAttribute('position',`-0.85 ${info?'0.36':'0.24'} 0.04`);
+  idxTxt.setAttribute('font','roboto'); wrap.appendChild(idxTxt);
+  const ntxt=document.createElement('a-text');
+  ntxt.setAttribute('value',name); ntxt.setAttribute('color','#7dff7d');
+  ntxt.setAttribute('width','1.7'); ntxt.setAttribute('align','center');
+  ntxt.setAttribute('position',`0.08 ${info?'0.30':'0.15'} 0.02`);
+  ntxt.setAttribute('font','roboto'); wrap.appendChild(ntxt);
+  if(info){
+    const itxt=document.createElement('a-text');
+    itxt.setAttribute('value',info); itxt.setAttribute('color','#aaffaa');
+    itxt.setAttribute('width','1.6'); itxt.setAttribute('align','center');
+    itxt.setAttribute('position','0 0.02 0.02'); itxt.setAttribute('font','roboto'); wrap.appendChild(itxt);
+  }
+  const ctxt=document.createElement('a-text');
+  ctxt.setAttribute('value',`${lat.toFixed(5)}°N  ${lon.toFixed(5)}°E`);
+  ctxt.setAttribute('color','#558855'); ctxt.setAttribute('width','1.5'); ctxt.setAttribute('align','center');
+  ctxt.setAttribute('position',`0 ${info?'-0.33':'-0.2'} 0.02`); ctxt.setAttribute('font','roboto'); wrap.appendChild(ctxt);
+  return wrap;
+}
+
+function spawnARPoint(lat,lon,name,info,index){
+  const scene=document.getElementById('ar-scene');
+  const root=document.createElement('a-entity');
+  root.setAttribute('gps-entity-place',`latitude:${lat};longitude:${lon}`);
+  root.setAttribute('id',`pt-${index}`);
+  const shaft=document.createElement('a-cylinder');
+  shaft.setAttribute('color','#cc2222'); shaft.setAttribute('radius','0.03');
+  shaft.setAttribute('height','1.1'); shaft.setAttribute('position','0 0.55 0');
+  shaft.setAttribute('material','shader:flat'); root.appendChild(shaft);
+  const head=document.createElement('a-sphere');
+  head.setAttribute('color','#ff4444'); head.setAttribute('radius','0.10');
+  head.setAttribute('position','0 1.15 0'); head.setAttribute('material','shader:flat'); root.appendChild(head);
+  const ring=document.createElement('a-torus');
+  ring.setAttribute('color','#ff4444'); ring.setAttribute('radius','0.16');
+  ring.setAttribute('radius-tubular','0.015'); ring.setAttribute('position','0 0.02 0');
+  ring.setAttribute('rotation','90 0 0'); ring.setAttribute('material','shader:flat;transparent:true;opacity:0.6'); root.appendChild(ring);
+  const vconn=document.createElement('a-cylinder');
+  vconn.setAttribute('color','#7dff7d'); vconn.setAttribute('radius','0.012');
+  vconn.setAttribute('height','0.9'); vconn.setAttribute('position','0 1.65 0');
+  vconn.setAttribute('material','shader:flat;transparent:true;opacity:0.4'); root.appendChild(vconn);
+  root.appendChild(makeLabel(name,info,lat,lon,index));
+  scene.appendChild(root);
+  return root;
+}
+
+function addRedLine(prevPt,currPt){
+  const{dx,dz}=arOffset(prevPt.lat,prevPt.lon,currPt.lat,currPt.lon);
+  const dist=haversine(prevPt.lat,prevPt.lon,currPt.lat,currPt.lon);
+  for(const yOff of[0.18,0.24]){
+    const le=document.createElement('a-entity');
+    le.setAttribute('line',`start:0 ${yOff} 0;end:${dx} ${yOff} ${dz};color:#FF2222`);
+    prevPt.entity.appendChild(le);
+  }
+  const mid=document.createElement('a-entity');
+  mid.setAttribute('position',`${dx/2} 1.1 ${dz/2}`); mid.setAttribute('billboard','');
+  const dbg=document.createElement('a-plane');
+  dbg.setAttribute('width','1.0'); dbg.setAttribute('height','0.36'); dbg.setAttribute('color','#1a0000');
+  dbg.setAttribute('material','shader:flat;transparent:true;opacity:0.82'); mid.appendChild(dbg);
+  const dtxt=document.createElement('a-text');
+  dtxt.setAttribute('value',`${dist.toFixed(2)} m`); dtxt.setAttribute('color','#FF6666');
+  dtxt.setAttribute('width','0.9'); dtxt.setAttribute('align','center');
+  dtxt.setAttribute('position','0 0 0.02'); dtxt.setAttribute('font','roboto'); mid.appendChild(dtxt);
+  prevPt.entity.appendChild(mid);
+}
+
+function drawPolygonMesh(pts){
+  const scene=document.getElementById('ar-scene');
+  if(S.polygonEl){S.polygonEl.remove();S.polygonEl=null;}
+  const ref=pts[0];
+  const entity=document.createElement('a-entity');
+  entity.setAttribute('gps-entity-place',`latitude:${ref.lat};longitude:${ref.lon}`);
+  entity.setAttribute('id','survey-polygon');
+  entity.addEventListener('loaded',()=>{
+    const shape=new THREE.Shape();
+    pts.forEach((p,i)=>{
+      const{dx,dz}=arOffset(ref.lat,ref.lon,p.lat,p.lon);
+      if(i===0) shape.moveTo(dx,-dz); else shape.lineTo(dx,-dz);
+    });
+    shape.closePath();
+    const fillGeo=new THREE.ShapeGeometry(shape);
+    const fillMat=new THREE.MeshBasicMaterial({color:0x00cc55,transparent:true,opacity:0.50,side:THREE.DoubleSide,depthWrite:false});
+    const fillMesh=new THREE.Mesh(fillGeo,fillMat);
+    fillMesh.rotation.x=-Math.PI/2; fillMesh.position.y=0.05;
+    entity.object3D.add(fillMesh);
+    const verts3D=pts.map(p=>{const{dx,dz}=arOffset(ref.lat,ref.lon,p.lat,p.lon);return new THREE.Vector3(dx,0,dz);});
+    const outlinePts=[...verts3D,verts3D[0]].map(v=>new THREE.Vector3(v.x,0.1,v.z));
+    const outlineGeo=new THREE.BufferGeometry().setFromPoints(outlinePts);
+    const outlineMat=new THREE.LineBasicMaterial({color:0x44ff88,linewidth:2});
+    entity.object3D.add(new THREE.Line(outlineGeo,outlineMat));
+    const cx=verts3D.reduce((s,v)=>s+v.x,0)/verts3D.length;
+    const cz=verts3D.reduce((s,v)=>s+v.z,0)/verts3D.length;
+    const areaM2=polygonAreaM2(pts);
+    const aLabel=document.createElement('a-entity');
+    aLabel.setAttribute('position',`${cx} 0.7 ${cz}`); aLabel.setAttribute('billboard','');
+    const aBg=document.createElement('a-plane');
+    aBg.setAttribute('width','2.2'); aBg.setAttribute('height','0.72'); aBg.setAttribute('color','#003314');
+    aBg.setAttribute('material','shader:flat;transparent:true;opacity:0.88'); aLabel.appendChild(aBg);
+    const aTxt1=document.createElement('a-text');
+    aTxt1.setAttribute('value',`POLYGON  (${pts.length} pts)`); aTxt1.setAttribute('color','#00ff88');
+    aTxt1.setAttribute('width','2.0'); aTxt1.setAttribute('align','center');
+    aTxt1.setAttribute('position','0 0.15 0.02'); aTxt1.setAttribute('font','roboto'); aLabel.appendChild(aTxt1);
+    const aTxt2=document.createElement('a-text');
+    aTxt2.setAttribute('value',`${areaM2.toFixed(2)} m²  |  ${(areaM2/10000).toFixed(4)} ha`);
+    aTxt2.setAttribute('color','#aaffcc'); aTxt2.setAttribute('width','2.0'); aTxt2.setAttribute('align','center');
+    aTxt2.setAttribute('position','0 -0.13 0.02'); aTxt2.setAttribute('font','roboto'); aLabel.appendChild(aTxt2);
+    entity.appendChild(aLabel);
+  });
+  scene.appendChild(entity);
+  S.polygonEl=entity;
+}
+
+/* ── SPAWN POINT ─────────────────────────────────────────────── */
+function spawnPoint(){
+  let lat,lon,egX,egY;
+  try{
+    if(S.coordMode==='egsa'){
+      egX=parseFloat(document.getElementById('ex').value);
+      egY=parseFloat(document.getElementById('ey').value);
+      if(isNaN(egX)||isNaN(egY)) throw new Error('coords');
+      if(egX<90000||egX>950000||egY<3800000||egY>4700000) toast('⚠ Coordinates outside Greek bounds',true);
+      const wgs=egsa87ToWGS84(egX,egY); lon=wgs[0]; lat=wgs[1];
+    } else {
+      lat=parseFloat(document.getElementById('wlat').value);
+      lon=parseFloat(document.getElementById('wlon').value);
+      if(isNaN(lat)||isNaN(lon)) throw new Error('coords');
+      const eg=wgs84ToEGSA87(lat,lon); egX=eg[0]; egY=eg[1];
+    }
+  } catch(e){toast('✕ Enter valid coordinates',true);return;}
+  const name=document.getElementById('pname').value.trim()||`Σ${S.points.length+1}`;
+  const info=document.getElementById('pinfo').value.trim();
+  const idx=S.points.length;
+  const entity=spawnARPoint(lat,lon,name,info,idx);
+  const pt={lat,lon,egX,egY,name,info,entity};
+  if(S.points.length>0) addRedLine(S.points[S.points.length-1],pt);
+  S.points.push(pt);
+  document.getElementById('pname').value=''; document.getElementById('pinfo').value='';
+  document.getElementById(S.coordMode==='egsa'?'ex':'wlat').focus();
+  updateUI();
+  toast(`✓ ${name} spawned at ${lat.toFixed(5)}°N`);
+  if(navigator.vibrate) navigator.vibrate(60);
+  if(S.viewMode==='plan') drawPlan();
+}
+
+/* ── POLYGON ─────────────────────────────────────────────────── */
+function createPolygon(){
+  if(S.points.length<3){toast('Need ≥ 3 points',true);return;}
+  drawPolygonMesh(S.points);
+  addRedLine(S.points[S.points.length-1],S.points[0]);
+  const area=polygonAreaM2(S.points), perim=polygonPerimeter(S.points);
+  document.getElementById('area-sqm').textContent=area.toFixed(2);
+  document.getElementById('area-conversions').innerHTML=
+    `${(area/10000).toFixed(4)} ha &nbsp;·&nbsp; ${(area/1000).toFixed(3)} στρέμματα<br>${(area/1e6).toFixed(6)} km²`;
+  document.getElementById('area-pts-count').textContent=`Polygon with ${S.points.length} vertices`;
+  document.getElementById('area-perimeter').textContent=`Perimeter: ${perim.toFixed(2)} m`;
+  document.getElementById('area-modal').classList.add('open');
+  if(navigator.vibrate) navigator.vibrate([80,40,80]);
+  if(S.viewMode==='plan') drawPlan();
+}
+
+/* ── UNDO / DELETE / CLEAR ───────────────────────────────────── */
+function undoLastPoint(){
+  if(!S.points.length) return;
+  const last=S.points.pop(); last.entity.remove();
+  if(S.polygonEl){S.polygonEl.remove();S.polygonEl=null;}
+  updateUI(); toast(`↩ ${last.name} removed`);
+  if(S.viewMode==='plan') drawPlan();
+}
+function deletePoint(i){
+  if(i<0||i>=S.points.length) return;
+  if(!confirm(`Delete point "${S.points[i].name}"?`)) return;
+  S.points.forEach(p=>p.entity&&p.entity.remove());
+  if(S.polygonEl){S.polygonEl.remove();S.polygonEl=null;}
+  S.points.splice(i,1);
+  S.points.forEach((p,j)=>{
+    p.entity=spawnARPoint(p.lat,p.lon,p.name,p.info,j);
+    if(j>0) addRedLine(S.points[j-1],p);
+  });
+  updateUI(); if(S.viewMode==='plan') drawPlan();
+}
+function clearAll(){
+  if(!S.points.length) return;
+  if(!confirm('Clear all points and polygon?')) return;
+  S.points.forEach(p=>p.entity&&p.entity.remove());
+  if(S.polygonEl){S.polygonEl.remove();S.polygonEl=null;}
+  S.points=[]; updateUI(); toast('Cleared');
+  if(S.viewMode==='plan') drawPlan();
+}
+
+/* ── 2D PLAN VIEW ────────────────────────────────────────────── */
+function drawPlan(){
+  const canvas=document.getElementById('plan-canvas');
+  const pv=document.getElementById('plan-view');
+  canvas.width=pv.clientWidth||window.innerWidth;
+  canvas.height=(pv.clientHeight-30)||window.innerHeight-80;
+  const ctx=canvas.getContext('2d'),W=canvas.width,H=canvas.height;
+  ctx.clearRect(0,0,W,H); ctx.fillStyle='#030c03'; ctx.fillRect(0,0,W,H);
+  ctx.strokeStyle='rgba(125,255,125,0.06)'; ctx.lineWidth=1;
+  const gs=40*S.planZoom;
+  for(let x=(S.planOffX%gs+gs)%gs;x<W;x+=gs){ctx.beginPath();ctx.moveTo(x,0);ctx.lineTo(x,H);ctx.stroke();}
+  for(let y=(S.planOffY%gs+gs)%gs;y<H;y+=gs){ctx.beginPath();ctx.moveTo(0,y);ctx.lineTo(W,y);ctx.stroke();}
+  if(!S.points.length){
+    ctx.fillStyle='rgba(125,255,125,0.3)'; ctx.font="14px 'Space Mono',monospace"; ctx.textAlign='center';
+    ctx.fillText('No points spawned yet',W/2,H/2);
+    ctx.font="10px 'Space Mono',monospace"; ctx.fillText('Input coordinates below and tap SPAWN',W/2,H/2+26);
+    return;
+  }
+  const xs=S.points.map(p=>p.egX),ys=S.points.map(p=>p.egY);
+  const minX=Math.min(...xs),maxX=Math.max(...xs),minY=Math.min(...ys),maxY=Math.max(...ys);
+  const rangeX=maxX-minX||1,rangeY=maxY-minY||1;
+  const pad=60,scale=Math.min((W-pad*2)/rangeX,(H-pad*2)/rangeY)*S.planZoom;
+  const toX=x=>(x-minX)*scale+pad+S.planOffX+(W-pad*2-rangeX*scale)/2;
+  const toY=y=>H-((y-minY)*scale+pad+S.planOffY+(H-pad*2-rangeY*scale)/2);
+  const px=S.points.map(p=>({x:toX(p.egX),y:toY(p.egY)}));
+  if(S.points.length>=3&&S.polygonEl){
+    ctx.beginPath(); px.forEach((p,i)=>i===0?ctx.moveTo(p.x,p.y):ctx.lineTo(p.x,p.y));
+    ctx.closePath(); ctx.fillStyle='rgba(0,204,85,0.35)'; ctx.fill();
+    ctx.strokeStyle='#00cc55'; ctx.lineWidth=2; ctx.stroke();
+  }
+  ctx.strokeStyle='#FF3333'; ctx.lineWidth=2;
+  for(let i=0;i<S.points.length-1;i++){
+    ctx.beginPath(); ctx.moveTo(px[i].x,px[i].y); ctx.lineTo(px[i+1].x,px[i+1].y); ctx.stroke();
+    const dist=haversine(S.points[i].lat,S.points[i].lon,S.points[i+1].lat,S.points[i+1].lon);
+    const mx=(px[i].x+px[i+1].x)/2,my=(px[i].y+px[i+1].y)/2;
+    ctx.fillStyle='rgba(10,20,10,0.75)';
+    if(ctx.roundRect) ctx.roundRect(mx-28,my-10,56,18,4); else ctx.rect(mx-28,my-10,56,18);
+    ctx.fill(); ctx.fillStyle='#FF6666'; ctx.font="9px 'Space Mono',monospace"; ctx.textAlign='center';
+    ctx.fillText(`${dist.toFixed(1)}m`,mx,my+4);
+  }
+  S.points.forEach((p,i)=>{
+    const{x,y}=px[i];
+    ctx.beginPath(); ctx.arc(x,y,12,0,Math.PI*2); ctx.fillStyle='rgba(255,68,68,0.18)'; ctx.fill();
+    ctx.beginPath(); ctx.arc(x,y,6,0,Math.PI*2); ctx.fillStyle='#FF4444'; ctx.fill();
+    ctx.strokeStyle='#FF8888'; ctx.lineWidth=1.5; ctx.stroke();
+    const label=`${i+1}. ${p.name}`, lw=ctx.measureText(label).width+12;
+    ctx.fillStyle='rgba(8,18,8,0.88)'; ctx.strokeStyle='rgba(125,255,125,0.3)'; ctx.lineWidth=1;
+    if(ctx.roundRect) ctx.roundRect(x-lw/2,y-30,lw,18,4); else ctx.rect(x-lw/2,y-30,lw,18);
+    ctx.fill(); ctx.stroke();
+    ctx.fillStyle='#7dff7d'; ctx.font="bold 10px 'Rajdhani',sans-serif"; ctx.textAlign='center';
+    ctx.fillText(label,x,y-17);
+    if(p.info){ctx.fillStyle='#aaffaa';ctx.font="9px 'Space Mono',monospace";ctx.fillText(p.info,x,y+22);}
+  });
+  if(S.points.length>=3&&S.polygonEl){
+    const cx=px.reduce((s,p)=>s+p.x,0)/px.length, cy=px.reduce((s,p)=>s+p.y,0)/px.length;
+    const area=polygonAreaM2(S.points);
+    ctx.fillStyle='rgba(0,30,15,0.85)';
+    if(ctx.roundRect) ctx.roundRect(cx-60,cy-18,120,36,8); else ctx.rect(cx-60,cy-18,120,36);
+    ctx.fill(); ctx.strokeStyle='#00cc55'; ctx.lineWidth=1; ctx.stroke();
+    ctx.fillStyle='#00ff88'; ctx.font="bold 12px 'Space Mono',monospace"; ctx.textAlign='center';
+    ctx.fillText(`${area.toFixed(1)} m²`,cx,cy);
+    ctx.fillStyle='#aaffcc'; ctx.font="9px 'Space Mono',monospace";
+    ctx.fillText(`${(area/10000).toFixed(4)} ha`,cx,cy+16);
+  }
+  const meterPx=scale; let scaleM=1;
+  for(const t of[1,2,5,10,20,50,100,200,500,1000,2000,5000]){if(t*meterPx>60){scaleM=t;break;}}
+  const sbW=scaleM*meterPx,sbX=16,sbY=H-30;
+  ctx.strokeStyle='#7dff7d'; ctx.lineWidth=2;
+  ctx.beginPath(); ctx.moveTo(sbX,sbY); ctx.lineTo(sbX+sbW,sbY); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(sbX,sbY-4); ctx.lineTo(sbX,sbY+4); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(sbX+sbW,sbY-4); ctx.lineTo(sbX+sbW,sbY+4); ctx.stroke();
+  ctx.fillStyle='#7dff7d'; ctx.font="9px 'Space Mono',monospace"; ctx.textAlign='center';
+  ctx.fillText(scaleM>=1000?scaleM/1000+'km':scaleM+'m',sbX+sbW/2,sbY-8);
+  const ax=W-28,ay=H-48;
+  ctx.strokeStyle='#7dff7d'; ctx.lineWidth=1.5;
+  ctx.beginPath(); ctx.moveTo(ax,ay+14); ctx.lineTo(ax,ay-14); ctx.stroke();
+  ctx.fillStyle='#7dff7d';
+  ctx.beginPath(); ctx.moveTo(ax-5,ay-8); ctx.lineTo(ax,ay-16); ctx.lineTo(ax+5,ay-8); ctx.fill();
+  ctx.font="bold 10px 'Space Mono',monospace"; ctx.textAlign='center'; ctx.fillText('N',ax,ay+26);
+}
+
+/* ── PLAN TOUCH/SCROLL ───────────────────────────────────────── */
+(function setupPlan(){
+  const c=document.getElementById('plan-canvas');
+  let ltd=null,ltx=null,lty=null;
+  c.addEventListener('touchstart',e=>{
+    if(e.touches.length===2) ltd=Math.hypot(e.touches[0].clientX-e.touches[1].clientX,e.touches[0].clientY-e.touches[1].clientY);
+    else if(e.touches.length===1){ltx=e.touches[0].clientX;lty=e.touches[0].clientY;}
+  },{passive:true});
+  c.addEventListener('touchmove',e=>{
+    if(e.touches.length===2){
+      const d=Math.hypot(e.touches[0].clientX-e.touches[1].clientX,e.touches[0].clientY-e.touches[1].clientY);
+      if(ltd){S.planZoom*=d/ltd;S.planZoom=Math.max(0.2,Math.min(20,S.planZoom));}
+      ltd=d; drawPlan();
+    } else if(e.touches.length===1&&ltx!==null){
+      S.planOffX+=e.touches[0].clientX-ltx; S.planOffY+=e.touches[0].clientY-lty;
+      ltx=e.touches[0].clientX; lty=e.touches[0].clientY; drawPlan();
+    }
+    e.preventDefault();
+  },{passive:false});
+  c.addEventListener('touchend',()=>{ltd=null;ltx=null;lty=null;});
+  c.addEventListener('wheel',e=>{
+    S.planZoom*=e.deltaY<0?1.1:0.9; S.planZoom=Math.max(0.2,Math.min(20,S.planZoom));
+    drawPlan(); e.preventDefault();
+  },{passive:false});
+})();
+
+/* ── BOOT ────────────────────────────────────────────────────── */
+window.addEventListener('load',()=>{
+  const statuses=['Loading proj4 EPSG:2100…','Initializing AR.js GPS engine…','Requesting camera & location…','TopoAR ready ✓'];
+  let si=0;
+  const statusEl=document.getElementById('loader-status');
+  const stInt=setInterval(()=>{si++;if(si<statuses.length) statusEl.textContent=statuses[si];else clearInterval(stInt);},550);
+  setTimeout(()=>{
+    const loader=document.getElementById('loader');
+    loader.style.opacity='0'; loader.style.pointerEvents='none';
+    setTimeout(()=>loader.style.display='none',500);
+    setTimeout(()=>{S.panelOpen=true;document.getElementById('input-panel').classList.remove('collapsed');},700);
+  },2400);
+  startGPS();
+  drawPlan();
+});
+window.addEventListener('resize',()=>{if(S.viewMode==='plan') drawPlan();});
+</script>
+</body>
+</html>
